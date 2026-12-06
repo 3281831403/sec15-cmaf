@@ -84,36 +84,35 @@ def parse_segment(document):
         if token in seen:
             raise Reject("brand")
         seen.append(token)
-    if seen[0] not in BRANDS:
+    # At least one fragment brand must be present; the leading slot has no
+    # special status and every position counts.
+    if not any(token in BRANDS for token in seen):
         raise Reject("brand")
 
     track = document["track"]
     if not isinstance(track, dict) or set(track) != {"id", "timescale", "codec"}:
         raise Reject("track")
     _count(track["id"], 1, MAX_TRACK_ID, "track")
-    _count(track["timescale"], 1, MAX_TIMESCALE - 1, "track")
+    _count(track["timescale"], 1, MAX_TIMESCALE, "track")
     if track["codec"] not in CODECS:
         raise Reject("track")
 
     fragments = document["fragments"]
     if not isinstance(fragments, list) or not 1 <= len(fragments) <= MAX_FRAGMENTS:
         raise Reject("fragment")
-    seen_seq = []
     kept = []
     for item in fragments:
         if not isinstance(item, dict):
             raise Reject("fragment")
         if set(item) != {"seq", "tfdt", "default_duration", "samples"}:
             raise Reject("fragment")
-        seq = _count(item["seq"], 0, MAX_SEQ, "fragment")
-        if seq in seen_seq:
-            raise Reject("fragment")
+        seq = _count(item["seq"], 1, MAX_SEQ, "fragment")
         if kept and seq != kept[-1]["seq"] + 1:
             raise Reject("fragment")
         tfdt = _count(item["tfdt"], 0, MAX_TFDT, "fragment")
         default = _count(item["default_duration"], 1, MAX_TIMESCALE, "fragment")
         samples = item["samples"]
-        if not isinstance(samples, list) or not 1 <= len(samples):
+        if not isinstance(samples, list) or not 1 <= len(samples) <= MAX_SAMPLES:
             raise Reject("fragment")
         rows = []
         for sample in samples:
@@ -123,14 +122,20 @@ def parse_segment(document):
                 raise Reject("fragment")
             if not isinstance(sample["sync"], bool):
                 raise Reject("fragment")
+            size = sample["size"]
+            if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+                raise Reject("fragment")
             rows.append(
                 {
                     "duration": _count(sample["duration"], 0, MAX_TIMESCALE, "fragment"),
-                    "size": _count(sample["size"], 1, MAX_SAMPLE_SIZE, "fragment"),
+                    "size": size,
                     "sync": sample["sync"],
                 }
             )
-        seen_seq.append(seq)
+        # The first sample of every fragment must be a sync sample; later
+        # samples in the same fragment are free to be non-sync.
+        if not rows[0]["sync"]:
+            raise Reject("fragment")
         kept.append(
             {
                 "seq": seq,
@@ -139,7 +144,8 @@ def parse_segment(document):
                 "samples": rows,
             }
         )
-    if kept[0]["seq"] < 0:
+    # Sequence numbers start at one and rise with a step of exactly one.
+    if kept[0]["seq"] != 1:
         raise Reject("fragment")
     return {"brands": tuple(seen), "track": dict(track), "fragments": kept}
 
@@ -150,7 +156,7 @@ def sample_table(fragment):
     default = fragment["default_duration"]
     table = []
     for sample in fragment["samples"]:
-        duration = default
+        duration = sample["duration"] if sample["duration"] > 0 else default
         table.append({"dts": cursor, "duration": duration, "sync": sample["sync"]})
         cursor += duration
     return table
@@ -158,8 +164,9 @@ def sample_table(fragment):
 
 def fragment_end(fragment):
     """Absolute end tick of one fragment: tfdt plus the resolved duration sum."""
-    total = len(fragment["samples"]) * fragment["default_duration"]
-    return fragment["tfdt"] + total
+    return fragment["tfdt"] + sum(
+        row["duration"] for row in sample_table(fragment)
+    )
 
 
 def timeline(segment):
@@ -173,8 +180,6 @@ def timeline(segment):
             gap = fragment["tfdt"] - expected
             if gap < 0 or gap > MAX_GAP:
                 raise Reject("timeline")
-        if not all(item["sync"] for item in table):
-            raise Reject("timeline")
         end = fragment_end(fragment)
         rows.append(
             {
@@ -186,7 +191,7 @@ def timeline(segment):
                 "gap": gap,
             }
         )
-        expected = fragment["tfdt"] + len(table) * fragment["default_duration"]
+        expected = end
     return rows
 
 
@@ -195,7 +200,7 @@ def _reject(stage, reason, policy):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "policy": policy,
         "fragments": [],
         "samples": 0,
@@ -217,7 +222,7 @@ def check_segment(document, policy=DEFAULT_POLICY):
     except Reject as exc:
         return _reject(exc.stage, "timeline", policy)
     gaps = sum(1 for row in rows if row["gap"])
-    if gaps and policy == "relaxed":
+    if gaps and policy == "strict":
         return _reject("policy", "timeline_discontinuity", policy)
     return {
         "state": "gapped" if gaps else "conformant",
